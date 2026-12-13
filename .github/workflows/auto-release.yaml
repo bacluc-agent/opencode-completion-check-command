@@ -22,7 +22,178 @@ jobs:
       pull-requests: write
     steps:
       - name: Create new tag
-        uses: projectsyn/pr-label-tag-action@796e1eaeafa4de313848e03bd5341d55a08a596d # v1.3.1
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         with:
-          trigger: |
-            Release
+          script: |
+            await (async () => {
+              const patchLabel = 'bump:patch'
+              const minorLabel = 'bump:minor'
+              const majorLabel = 'bump:major'
+              const triggersList = ['Release']
+              const releaseComment = '🚀 Merging this PR will release `<next-version>`'
+              const releasedComment =
+                '🚀 This PR has been released as [`<next-version>`](<release-url>)'
+              const unmergedComment =
+                'This PR has been closed unmerged. No new release will be created for these changes'
+
+              const formatCode = (text) => `\`${text}\``
+              const formatComment = (comment, nextVer, releaseURL) =>
+                comment
+                  .replaceAll('<next-version>', nextVer)
+                  .replaceAll('<release-url>', releaseURL)
+
+              async function createOrUpdateComment(body, updateOnly) {
+                if (!context.payload.pull_request) {
+                  throw new Error(
+                    `Action is running on a '${context.eventName}' event, only 'pull_request' events are supported`
+                  )
+                }
+                const prNum = context.payload.pull_request.number
+                const allComments = await github.paginate(github.rest.issues.listComments, {
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  issue_number: prNum
+                })
+                const comments = allComments.filter(
+                  (comment) =>
+                    comment.user &&
+                    comment.user.login === 'github-actions[bot]' &&
+                    comment.body &&
+                    comment.body.includes('🛠️ _Auto tagging ')
+                )
+                if (comments.length > 0) {
+                  if (comments.length > 1) {
+                    console.log(
+                      'Multiple potential comments owned by this action found, editing oldest'
+                    )
+                  }
+                  await github.rest.issues.updateComment({
+                    owner: context.repo.owner,
+                    repo: context.repo.repo,
+                    issue_number: prNum,
+                    comment_id: comments[0].id,
+                    body
+                  })
+                } else if (!updateOnly) {
+                  await github.rest.issues.createComment({
+                    owner: context.repo.owner,
+                    repo: context.repo.repo,
+                    issue_number: prNum,
+                    body
+                  })
+                }
+              }
+
+              if (!context.payload.pull_request) {
+                throw new Error(
+                  `Action is running for a '${context.eventName}' event. Only 'pull_request' events are supported`
+                )
+              }
+
+              const prLabels = context.payload.pull_request.labels.map((lbl) => lbl.name)
+              const bumpLabels = prLabels.filter(
+                (l) => l === patchLabel || l === minorLabel || l === majorLabel
+              )
+
+              if (bumpLabels.length === 0) {
+                await createOrUpdateComment(
+                  'No bump labels present\n\n🛠️ _Auto tagging disabled_',
+                  true
+                )
+                return
+              }
+              if (bumpLabels.length > 1) {
+                const labels = bumpLabels.map(formatCode).join(', ')
+                await createOrUpdateComment(
+                  `Found ${bumpLabels.length} bump labels (${labels}), ` +
+                    'please make sure you only add one bump label.\n\n🛠️ _Auto tagging disabled_'
+                )
+                return
+              }
+
+              const label = bumpLabels[0]
+              const bump =
+                label === patchLabel ? 'patch' : label === minorLabel ? 'minor' : 'major'
+
+              const tagsResp = await github.paginate(github.rest.repos.listTags, context.repo)
+              const tags = tagsResp
+                .map(({ name }) => name)
+                .filter((tag) => /^v\d+\.\d+\.\d+$/.test(tag))
+                .sort((a, b) => {
+                  const pa = a.slice(1).split('.').map(Number)
+                  const pb = b.slice(1).split('.').map(Number)
+                  for (let i = 0; i < 3; i++) {
+                    if (pb[i] !== pa[i]) return pb[i] - pa[i]
+                  }
+                  return 0
+                })
+              const currVer = tags.length === 0 ? 'v0.0.0' : tags[0]
+              const parts = currVer.slice(1).split('.').map(Number)
+              if (bump === 'patch') {
+                parts[2] += 1
+              } else if (bump === 'minor') {
+                parts[1] += 1
+                parts[2] = 0
+              } else {
+                parts[0] += 1
+                parts[1] = 0
+                parts[2] = 0
+              }
+              const nextVer = `v${parts.join('.')}`
+              console.log(`Found ${label}: bumping ${currVer} to ${nextVer}`)
+
+              const releaseURL = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/releases/tag/${nextVer}`
+              const triggers = triggersList.map(formatCode).join(', ')
+
+              const ghAction = context.payload.action
+              const ghMerged = context.payload.pull_request['merged']
+              if (ghAction === 'closed' && ghMerged === true) {
+                if (!context.payload.pull_request.merge_commit_sha) {
+                  throw new Error("Creating tag for unmerged PRs isn't supported")
+                }
+                await github.rest.git.createRef({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  ref: `refs/tags/${nextVer}`,
+                  sha: context.payload.pull_request.merge_commit_sha
+                })
+                const { data: workflows } = await github.rest.actions.listRepoWorkflows({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo
+                })
+                for (const name of triggersList) {
+                  const wfs = workflows.workflows.filter((wf) => wf.name === name)
+                  if (wfs.length === 0) {
+                    console.log(`No workflow with name ${name} found, skipping`)
+                  }
+                  for (const wf of wfs) {
+                    await github.rest.actions.createWorkflowDispatch({
+                      owner: context.repo.owner,
+                      repo: context.repo.repo,
+                      workflow_id: wf.id,
+                      ref: `refs/tags/${nextVer}`
+                    })
+                  }
+                }
+                await createOrUpdateComment(
+                  `${formatComment(releasedComment, nextVer, releaseURL)}\n\n` +
+                    `${triggers.length > 0 ? `Triggering workflows ${triggers}\n\n` : ''}` +
+                    `🛠️ _Auto tagging enabled_ with label ${formatCode(label)}`
+                )
+              } else if (ghAction === 'closed') {
+                await createOrUpdateComment(
+                  `${formatComment(unmergedComment, nextVer, releaseURL)}\n\n` +
+                    '🛠️ _Auto tagging disabled_'
+                )
+              } else {
+                await createOrUpdateComment(
+                  `${formatComment(releaseComment, nextVer, releaseURL)}\n\n` +
+                    `${
+                      triggers.length > 0
+                        ? `Merging will trigger workflows ${triggers}\n\n`
+                        : ''
+                    }` +
+                    `🛠️ _Auto tagging enabled_ with label ${formatCode(label)}`
+                )
+              }
+            })()
