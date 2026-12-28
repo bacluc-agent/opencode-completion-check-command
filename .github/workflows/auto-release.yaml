@@ -22,7 +22,121 @@ jobs:
       pull-requests: write
     steps:
       - name: Create new tag
-        uses: projectsyn/pr-label-tag-action@796e1eaeafa4de313848e03bd5341d55a08a596d # v1.3.1
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         with:
-          trigger: |
-            Release
+          script: |
+            const pullRequest = context.payload.pull_request
+            if (!pullRequest) {
+              core.setFailed(`Action is running for a '${context.eventName}' event. Only 'pull_request' events are supported`)
+              return
+            }
+
+            const bumpLabels = ['bump:patch', 'bump:minor', 'bump:major']
+            const labels = pullRequest.labels
+              .map(label => label.name)
+              .filter(label => bumpLabels.includes(label))
+            const formatCode = text => `\`${text}\``
+            const comment = async (body, updateOnly = false) => {
+              const comments = await github.paginate(github.rest.issues.listComments, {
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: pullRequest.number,
+              })
+              const actionComments = comments.filter(comment =>
+                comment.user &&
+                comment.user.login === 'github-actions[bot]' &&
+                comment.body &&
+                comment.body.includes('🛠️ _Auto tagging ')
+              )
+              if (actionComments.length > 0) {
+                if (actionComments.length > 1) {
+                  core.warning('Multiple potential comments owned by this action found, editing oldest')
+                }
+                await github.rest.issues.updateComment({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  issue_number: pullRequest.number,
+                  comment_id: actionComments[0].id,
+                  body,
+                })
+              } else if (!updateOnly) {
+                await github.rest.issues.createComment({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  issue_number: pullRequest.number,
+                  body,
+                })
+              }
+            }
+
+            if (labels.length > 1) {
+              await comment(
+                `Found ${labels.length} bump labels (${labels.map(formatCode).join(', ')}), ` +
+                'please make sure you only add one bump label.\n\n🛠️ _Auto tagging disabled_'
+              )
+              return
+            }
+            if (labels.length === 0) {
+              await comment('No bump labels present\n\n🛠️ _Auto tagging disabled_', true)
+              return
+            }
+
+            const tags = (await github.paginate(github.rest.repos.listTags, context.repo))
+              .map(({ name }) => name)
+              .filter(tag => /^v\d+\.\d+\.\d+$/.test(tag))
+              .sort((a, b) => {
+                const aParts = a.slice(1).split('.').map(Number)
+                const bParts = b.slice(1).split('.').map(Number)
+                for (let index = 0; index < 3; index++) {
+                  if (aParts[index] !== bParts[index]) return bParts[index] - aParts[index]
+                }
+                return 0
+              })
+            const currentVersion = tags[0] || 'v0.0.0'
+            const versionParts = currentVersion.slice(1).split('.').map(Number)
+            const bump = labels[0] === 'bump:major' ? 0 : labels[0] === 'bump:minor' ? 1 : 2
+            versionParts[bump] += 1
+            for (let index = bump + 1; index < 3; index++) versionParts[index] = 0
+            const nextVersion = `v${versionParts.join('.')}`
+            const releaseUrl = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/releases/tag/${nextVersion}`
+            const triggers = ['Release'].map(formatCode).join(', ')
+            const formatComment = text => text
+              .replaceAll('<next-version>', nextVersion)
+              .replaceAll('<release-url>', releaseUrl)
+
+            if (context.payload.action === 'closed' && pullRequest.merged === true) {
+              await github.rest.git.createRef({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                ref: `refs/tags/${nextVersion}`,
+                sha: pullRequest.merge_commit_sha,
+              })
+              const workflows = (await github.rest.actions.listRepoWorkflows({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+              })).data.workflows
+              for (const workflow of workflows.filter(workflow => workflow.name === 'Release')) {
+                await github.rest.actions.createWorkflowDispatch({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  workflow_id: workflow.id,
+                  ref: `refs/tags/${nextVersion}`,
+                })
+              }
+              await comment(
+                `${formatComment('🚀 This PR has been released as [`<next-version>`](<release-url>)')}\n\n` +
+                `Triggering workflows ${triggers}\n\n` +
+                `🛠️ _Auto tagging enabled_ with label ${formatCode(labels[0])}`
+              )
+            } else if (context.payload.action === 'closed') {
+              await comment(
+                'This PR has been closed unmerged. No new release will be created for these changes\n\n' +
+                '🛠️ _Auto tagging disabled_'
+              )
+            } else {
+              await comment(
+                `${formatComment('🚀 Merging this PR will release `<next-version>`')}\n\n` +
+                `Merging will trigger workflows ${triggers}\n\n` +
+                `🛠️ _Auto tagging enabled_ with label ${formatCode(labels[0])}`
+              )
+            }
