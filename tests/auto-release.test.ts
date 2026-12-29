@@ -24,6 +24,7 @@ type RunOptions = {
   comments?: Array<{ id: number; user?: { login: string }; body?: string }>
   tags?: string[]
   workflows?: Array<{ id: number; name: string }>
+  failure?: 'comments' | 'tags' | 'workflows' | 'tag' | 'dispatch'
 }
 
 async function runAutoRelease(options: RunOptions = {}) {
@@ -47,6 +48,12 @@ async function runAutoRelease(options: RunOptions = {}) {
   const github = {
     rest,
     paginate: vi.fn(async (endpoint: unknown) => {
+      if (
+        (endpoint === rest.issues.listComments && options.failure === 'comments') ||
+        (endpoint === rest.repos.listTags && options.failure === 'tags')
+      ) {
+        throw new Error(`${options.failure} failed`)
+      }
       if (endpoint === rest.issues.listComments) return options.comments ?? []
       if (endpoint === rest.repos.listTags) return (options.tags ?? []).map((name) => ({ name }))
       throw new Error('Unexpected pagination endpoint')
@@ -75,6 +82,15 @@ async function runAutoRelease(options: RunOptions = {}) {
     },
   }
   rest.actions.listRepoWorkflows.mockResolvedValue({ data: { workflows: options.workflows ?? [] } })
+  if (options.failure === 'comments') rest.issues.listComments.mockRejectedValue(new Error('comments failed'))
+  if (options.failure === 'tags') rest.repos.listTags.mockRejectedValue(new Error('tags failed'))
+  if (options.failure === 'workflows') {
+    rest.actions.listRepoWorkflows.mockRejectedValue(new Error('workflows failed'))
+  }
+  if (options.failure === 'tag') rest.git.createRef.mockRejectedValue(new Error('tag failed'))
+  if (options.failure === 'dispatch') {
+    rest.actions.createWorkflowDispatch.mockRejectedValue(new Error('dispatch failed'))
+  }
   const core = { setFailed: vi.fn(), warning: vi.fn() }
 
   await (
@@ -131,6 +147,18 @@ describe('auto-release inline script', () => {
     expect(rest.repos.listTags).not.toHaveBeenCalled()
   })
 
+  it('leaves an existing comment unchanged when no bump label is present', async () => {
+    const { rest } = await runAutoRelease({
+      labels: [],
+      comments: [{ id: 42, user: { login: 'github-actions[bot]' }, body: '🛠️ _Auto tagging enabled_' }],
+    })
+
+    expect(rest.issues.updateComment).toHaveBeenCalledWith(
+      expect.objectContaining({ comment_id: 42, body: expect.stringContaining('No bump labels') }),
+    )
+    expect(rest.issues.createComment).not.toHaveBeenCalled()
+  })
+
   it('updates an existing bot comment instead of creating another', async () => {
     const { rest } = await runAutoRelease({
       labels: ['bump:patch'],
@@ -143,7 +171,18 @@ describe('auto-release inline script', () => {
     expect(rest.issues.createComment).not.toHaveBeenCalled()
   })
 
-  it('tags a merged closed pull request, dispatches Release, and comments', async () => {
+  it('selects the highest stable tag and ignores malformed and prerelease tags', async () => {
+    const { rest } = await runAutoRelease({
+      labels: ['bump:patch'],
+      tags: ['v2.0.0-rc.1', 'release-99.0.0', 'v10.2.9', 'v9.99.99'],
+    })
+
+    expect(rest.issues.createComment).toHaveBeenCalledWith(
+      expect.objectContaining({ body: expect.stringContaining('v10.2.10') }),
+    )
+  })
+
+  it('tags a merged closed pull request, dispatches every Release workflow, and comments', async () => {
     const { rest } = await runAutoRelease({
       action: 'closed',
       merged: true,
@@ -151,6 +190,7 @@ describe('auto-release inline script', () => {
       tags: ['v2.0.0'],
       workflows: [
         { id: 9, name: 'Release' },
+        { id: 11, name: 'Release' },
         { id: 10, name: 'CI' },
       ],
     })
@@ -159,9 +199,24 @@ describe('auto-release inline script', () => {
     expect(rest.actions.createWorkflowDispatch).toHaveBeenCalledWith(
       expect.objectContaining({ workflow_id: 9, ref: 'refs/tags/v2.0.1' }),
     )
+    expect(rest.actions.createWorkflowDispatch).toHaveBeenCalledWith(
+      expect.objectContaining({ workflow_id: 11, ref: 'refs/tags/v2.0.1' }),
+    )
     expect(rest.issues.createComment).toHaveBeenCalledWith(
       expect.objectContaining({ body: expect.stringContaining('has been released as') }),
     )
+  })
+
+  it('does not dispatch when there are no Release workflows', async () => {
+    const { rest } = await runAutoRelease({
+      action: 'closed',
+      merged: true,
+      labels: ['bump:patch'],
+      workflows: [{ id: 10, name: 'CI' }],
+    })
+
+    expect(rest.git.createRef).toHaveBeenCalled()
+    expect(rest.actions.createWorkflowDispatch).not.toHaveBeenCalled()
   })
 
   it('comments without tagging an unmerged closed pull request', async () => {
@@ -172,5 +227,25 @@ describe('auto-release inline script', () => {
     expect(rest.issues.createComment).toHaveBeenCalledWith(
       expect.objectContaining({ body: expect.stringContaining('closed unmerged') }),
     )
+  })
+
+  it('propagates GitHub API failures', async () => {
+    await expect(runAutoRelease({ failure: 'comments' })).rejects.toThrow('comments failed')
+    await expect(runAutoRelease({ failure: 'tags' })).rejects.toThrow('tags failed')
+    await expect(
+      runAutoRelease({ action: 'closed', merged: true, labels: ['bump:patch'], failure: 'tag' }),
+    ).rejects.toThrow('tag failed')
+    await expect(
+      runAutoRelease({ action: 'closed', merged: true, labels: ['bump:patch'], failure: 'workflows' }),
+    ).rejects.toThrow('workflows failed')
+    await expect(
+      runAutoRelease({
+        action: 'closed',
+        merged: true,
+        labels: ['bump:patch'],
+        workflows: [{ id: 9, name: 'Release' }],
+        failure: 'dispatch',
+      }),
+    ).rejects.toThrow('dispatch failed')
   })
 })
